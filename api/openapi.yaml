@@ -188,6 +188,28 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/Suggestion' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/evaluate:
+    post:
+      tags: [alerts]
+      summary: >-
+        Evaluate the profile's open session/activity against its settings
+        and create alert rows when the session limit (US-8) or activity
+        threshold (US-5) is crossed. Idempotent — at most one alert per
+        (session, log, type). Called periodically by the app.
+      operationId: evaluateProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Evaluation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alertsCreated:
+                    type: array
+                    items: { $ref: '#/components/schemas/Alert' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/categories:
     get:
       tags: [activity]

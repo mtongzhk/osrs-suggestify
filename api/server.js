@@ -204,6 +204,93 @@ const routes = [
     },
   },
   {
+    method: 'POST', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/evaluate$/i,
+    handler: async (_req, res, m) => {
+      // Evaluates the profile's open session/activity against its settings
+      // and creates alert rows when thresholds are crossed (US-5, US-8).
+      // Called periodically by the app; idempotent — at most one alert per
+      // (session, log, type) so it fires once per over-limit episode.
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
+      const settings = profile.settings ?? {};
+
+      const { data: session, error: sErr } = await supabase
+        .from('sessions')
+        .select('*')
+        .eq('profile_id', m[1])
+        .is('ended_at', null)
+        .maybeSingle();
+      if (sErr) return dbFail(res, sErr, 'load session');
+      if (!session) return { alertsCreated: [] };
+
+      const now = Date.now();
+      const sessionMinutes = (now - new Date(session.started_at).getTime()) / 60000;
+      const created = [];
+
+      const existingFor = async (filters) => {
+        let q = supabase
+          .from('alerts')
+          .select('alert_id')
+          .eq('session_id', session.session_id);
+        for (const [k, v] of Object.entries(filters)) q = q.eq(k, v);
+        const { data } = await q.limit(1);
+        return (data ?? []).length > 0;
+      };
+
+      // US-8: session play-time limit.
+      const sessionLimit = settings.session_limit_minutes;
+      if (sessionLimit && sessionMinutes >= sessionLimit) {
+        if (!(await existingFor({ alert_type: 'session_limit' }))) {
+          const { data, error } = await supabase
+            .from('alerts')
+            .insert({ session_id: session.session_id, alert_type: 'session_limit' })
+            .select('*')
+            .single();
+          if (error) return dbFail(res, error, 'create session alert');
+          created.push(data);
+        }
+      }
+
+      // US-5: per-activity threshold (default 180 minutes).
+      const { data: log, error: lErr } = await supabase
+        .from('activity_logs')
+        .select('log_id, started_at')
+        .eq('session_id', session.session_id)
+        .is('ended_at', null)
+        .maybeSingle();
+      if (lErr) return dbFail(res, lErr, 'load activity log');
+
+      const threshold = settings.activity_threshold_minutes ?? 180;
+      if (log) {
+        const logMinutes = (now - new Date(log.started_at).getTime()) / 60000;
+        if (logMinutes >= threshold) {
+          const dup = await supabase
+            .from('alerts')
+            .select('alert_id')
+            .eq('session_id', session.session_id)
+            .eq('log_id', log.log_id)
+            .eq('alert_type', 'activity_threshold')
+            .limit(1);
+          if (!(dup.data ?? []).length) {
+            const { data, error } = await supabase
+              .from('alerts')
+              .insert({
+                session_id: session.session_id,
+                log_id: log.log_id,
+                alert_type: 'activity_threshold',
+              })
+              .select('*')
+              .single();
+            if (error) return dbFail(res, error, 'create activity alert');
+            created.push(data);
+          }
+        }
+      }
+
+      return { alertsCreated: created };
+    },
+  },
+  {
     method: 'GET', pattern: /^\/api\/categories$/,
     handler: async () => {
       const { data, error } = await supabase

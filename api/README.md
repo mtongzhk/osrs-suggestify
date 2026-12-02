@@ -46,6 +46,7 @@ Full contract in [`openapi.yaml`](./openapi.yaml). Summary:
 | GET | `/api/profiles/:id/alerts` | Alerts for a profile |
 | POST | `/api/alerts/:id/snooze` | Snooze (unlimited, US-9) |
 | GET | `/api/profiles/:id/suggestions` | Suggestions with reasons (US-10/11) |
+| POST | `/api/profiles/:id/evaluate` | Create threshold/session-limit alerts (US-5/US-8); idempotent |
 | GET | `/api/categories` | Activity categories |
 | GET | `/api/activities?category_id=` | Activities (read-only wiki data) |
 | POST | `/api/sessions/start` | Start a session |
