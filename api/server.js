@@ -216,7 +216,7 @@ const routes = [
   },
   {
     method: 'GET', pattern: /^\/api\/activities$/,
-    handler: async (req, res, url) => {
+    handler: async (req, res, _m, url) => {
       const categoryId = url.searchParams.get('category_id');
       let q = supabase
         .from('activities')
