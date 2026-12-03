@@ -6,8 +6,8 @@
   "type": "module",
   "main": "src/main/index.js",
   "scripts": {
-    "start": "electron .",
-    "dev": "electron .",
+    "start": "env -u ELECTRON_RUN_AS_NODE electron .",
+    "dev": "env -u ELECTRON_RUN_AS_NODE electron .",
     "api": "node api/server.js",
     "test": "node --test src"
   },
