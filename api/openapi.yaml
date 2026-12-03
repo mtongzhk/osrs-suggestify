@@ -1,0 +1,499 @@
+openapi: 3.0.3
+info:
+  title: OSRS Suggestify Local API
+  description: >-
+    Local backend API for the OSRS Suggestify Electron app. Bound to
+    127.0.0.1 only; proxies all persistence to Supabase. The renderer must
+    use this API — it never connects to Supabase directly.
+  version: 0.2.0
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local development server
+tags:
+  - name: health
+  - name: profiles
+  - name: activity
+  - name: settings
+  - name: alerts
+  - name: suggestions
+paths:
+  /api/health:
+    get:
+      tags: [health]
+      summary: Health check
+      operationId: getHealth
+      responses:
+        '200':
+          description: API is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  time: { type: string, format: date-time }
+  /api/profiles:
+    get:
+      tags: [profiles]
+      summary: List profiles (with settings)
+      operationId: listProfiles
+      responses:
+        '200':
+          description: All profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Profile' }
+    post:
+      tags: [profiles]
+      summary: Create a profile linked to a game account (US-1)
+      operationId: createProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [game_username]
+              properties:
+                game_username:
+                  type: string
+                  description: OSRS display name (RSN), 1-12 chars
+                display_name:
+                  type: string
+      responses:
+        '201':
+          description: Profile created (settings row auto-created with defaults)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/profiles/{profileId}:
+    get:
+      tags: [profiles]
+      summary: Get one profile with settings
+      operationId: getProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/select:
+    post:
+      tags: [profiles]
+      summary: Switch the selected profile (US-2); at most one profile is selected
+      operationId: selectProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Selection updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string, format: uuid }
+                  is_selected: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/settings:
+    put:
+      tags: [settings]
+      summary: Update per-profile preferences (US-12)
+      operationId: updateSettings
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                session_limit_minutes:
+                  type: integer
+                  nullable: true
+                  description: Session play-time limit in minutes (US-7)
+                activity_threshold_minutes:
+                  type: integer
+                  description: Activity alert threshold; default 180 (US-5/US-6)
+                snooze_minutes:
+                  type: integer
+                  description: Snooze duration in minutes (US-9)
+                alert_method:
+                  type: string
+                  enum: [banner, notification, sound, banner+sound]
+      responses:
+        '200':
+          description: Updated settings row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/state:
+    get:
+      tags: [activity]
+      summary: Open session + current activity log for a profile (Activity Tracker)
+      operationId: getProfileState
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Session and current activity (either may be null)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string, format: uuid }
+                  session:
+                    allOf: [{ $ref: '#/components/schemas/Session' }]
+                    nullable: true
+                  currentActivity:
+                    allOf: [{ $ref: '#/components/schemas/ActivityLog' }]
+                    nullable: true
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/alerts:
+    get:
+      tags: [alerts]
+      summary: Alerts for a profile, newest first (includes snooze state)
+      operationId: listAlerts
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Alert' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/suggestions:
+    get:
+      tags: [suggestions]
+      summary: Suggestions for a profile with embedded activity data (US-10/US-11)
+      operationId: listSuggestions
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Suggestions, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Suggestion' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/evaluate:
+    post:
+      tags: [alerts]
+      summary: >-
+        Evaluate the profile's open session/activity against its settings
+        and create alert rows when the session limit (US-8) or activity
+        threshold (US-5) is crossed. Idempotent — at most one alert per
+        (session, log, type). Called periodically by the app.
+      operationId: evaluateProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Evaluation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alertsCreated:
+                    type: array
+                    items: { $ref: '#/components/schemas/Alert' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/categories:
+    get:
+      tags: [activity]
+      summary: List activity categories
+      operationId: listCategories
+      responses:
+        '200':
+          description: Categories ordered by id
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Category' }
+  /api/activities:
+    get:
+      tags: [activity]
+      summary: List activities (optionally filtered by category_id)
+      operationId: listActivities
+      parameters:
+        - name: category_id
+          in: query
+          required: false
+          schema: { type: integer }
+      responses:
+        '200':
+          description: Activities
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Activity' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+  /api/sessions/start:
+    post:
+      tags: [activity]
+      summary: Start a play session for a profile (feature 2.3)
+      operationId: startSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id]
+              properties:
+                profile_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Session created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/sessions/{sessionId}/end:
+    post:
+      tags: [activity]
+      summary: End a session and finalize total_minutes
+      operationId: endSession
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Ended session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/activity-logs/start:
+    post:
+      tags: [activity]
+      summary: >-
+        Start an activity log on an open session. Temporary stand-in for
+        automatic activity detection (US-4) — the Level 2 spec requires
+        automatic detection; manual selection is a prototype limitation.
+      operationId: startActivityLog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, activity_id]
+              properties:
+                session_id: { type: string, format: uuid }
+                activity_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Log created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActivityLog' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/activity-logs/{logId}/end:
+    post:
+      tags: [activity]
+      summary: End an activity log and update the session total
+      operationId: endActivityLog
+      parameters:
+        - name: logId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Ended log with elapsed_minutes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActivityLog' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/alerts/{alertId}/snooze:
+    post:
+      tags: [alerts]
+      summary: Snooze an alert — unlimited per spec (US-9)
+      operationId: snoozeAlert
+      parameters:
+        - name: alertId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                minutes:
+                  type: integer
+                  description: Override; defaults to the profile's snooze_minutes setting
+      responses:
+        '200':
+          description: Alert with incremented snooze_count and new snoozed_until
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Alert' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/completed-activities:
+    post:
+      tags: [suggestions]
+      summary: Mark a one-time activity (e.g. quest) as completed for a profile (US-10)
+      operationId: markCompleted
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id, activity_id]
+              properties:
+                profile_id: { type: string, format: uuid }
+                activity_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Completion recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletedActivity' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+components:
+  parameters:
+    ProfileId:
+      name: profileId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    ValidationError:
+      description: Invalid input
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Conflicts with existing state or unique constraint
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: {}
+    Profile:
+      type: object
+      properties:
+        profile_id: { type: string, format: uuid }
+        game_username: { type: string }
+        display_name: { type: string }
+        created_at: { type: string, format: date-time }
+        is_selected: { type: boolean }
+        settings:
+          allOf: [{ $ref: '#/components/schemas/Settings' }]
+          nullable: true
+    Settings:
+      type: object
+      properties:
+        settings_id: { type: string, format: uuid }
+        profile_id: { type: string, format: uuid }
+        session_limit_minutes: { type: integer, nullable: true }
+        activity_threshold_minutes: { type: integer, default: 180 }
+        snooze_minutes: { type: integer }
+        alert_method: { type: string }
+    Category:
+      type: object
+      properties:
+        category_id: { type: integer }
+        name: { type: string }
+        group_label: { type: string }
+        is_one_time: { type: boolean }
+    Activity:
+      type: object
+      properties:
+        activity_id: { type: string, format: uuid }
+        category_id: { type: integer }
+        name: { type: string }
+        wiki_url: { type: string, nullable: true }
+        description: { type: string, nullable: true }
+        categories: { $ref: '#/components/schemas/Category' }
+    CompletedActivity:
+      type: object
+      properties:
+        completed_id: { type: string, format: uuid }
+        profile_id: { type: string, format: uuid }
+        activity_id: { type: string, format: uuid }
+        completed_at: { type: string, format: date-time }
+    Session:
+      type: object
+      properties:
+        session_id: { type: string, format: uuid }
+        profile_id: { type: string, format: uuid }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time, nullable: true }
+        total_minutes: { type: integer }
+    ActivityLog:
+      type: object
+      properties:
+        log_id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid }
+        activity_id: { type: string, format: uuid }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time, nullable: true }
+        elapsed_minutes: { type: integer }
+        activities: { $ref: '#/components/schemas/Activity' }
+        sessions: { $ref: '#/components/schemas/Session' }
+    Alert:
+      type: object
+      properties:
+        alert_id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid }
+        log_id: { type: string, format: uuid, nullable: true }
+        alert_type:
+          type: string
+          enum: [activity_threshold, session_limit]
+        triggered_at: { type: string, format: date-time }
+        snooze_count: { type: integer }
+        snoozed_until: { type: string, format: date-time, nullable: true }
+    Suggestion:
+      type: object
+      properties:
+        suggestion_id: { type: string, format: uuid }
+        profile_id: { type: string, format: uuid }
+        activity_id: { type: string, format: uuid }
+        alert_id: { type: string, format: uuid, nullable: true }
+        reason: { type: string }
+        suggested_at: { type: string, format: date-time }
+        activities: { $ref: '#/components/schemas/Activity' }
