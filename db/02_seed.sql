@@ -23,9 +23,9 @@ INSERT INTO profiles (profile_id, game_username, display_name, is_selected) VALU
 -- ---------------------------------------------------------------------------
 INSERT INTO settings
     (profile_id, session_limit_minutes, activity_threshold_minutes, snooze_minutes, alert_method) VALUES
-    ('a0000000-0000-4000-8000-000000000001', 120, 180, 15, 'banner'),
-    ('a0000000-0000-4000-8000-000000000002', NULL, 240, 30, 'notification'),
-    ('a0000000-0000-4000-8000-000000000003', 180, 180, 10, 'banner+sound');
+    ('a0000000-0000-4000-8000-000000000001', 120, 180, 15, 'popup'),
+    ('a0000000-0000-4000-8000-000000000002', NULL, 240, 30, 'popup'),
+    ('a0000000-0000-4000-8000-000000000003', 180, 180, 10, 'popup');
 
 -- ---------------------------------------------------------------------------
 -- categories (3 rows) — Skills & Minigames share one group; Quests are the

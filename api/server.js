@@ -117,7 +117,20 @@ async function listProfiles() {
   const { data, error } = await supabase
     .from('profiles')
     .select('*, settings(*)')
+    .is('deleted_at', null) // Level 3: soft-deleted profiles are hidden
     .order('created_at', { ascending: true });
+  if (error) throw error;
+  return data ?? [];
+}
+
+async function listDeletedProfiles() {
+  // Spec: only the 3 most recently deleted profiles can be restored.
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('profile_id, game_username, display_name, created_at, deleted_at')
+    .not('deleted_at', 'is', null)
+    .order('deleted_at', { ascending: false })
+    .limit(3);
   if (error) throw error;
   return data ?? [];
 }
@@ -132,6 +145,26 @@ async function getProfile(id) {
   return data;
 }
 
+// Level 3: suggestions exclude completed activities and anything the profile
+// hid via "Not now" / "Never show again".
+async function getVisibleSuggestions(profileId) {
+  const [completed, hidden] = await Promise.all([
+    supabase.from('completed_activities').select('activity_id').eq('profile_id', profileId),
+    supabase.from('hidden_activities').select('activity_id').eq('profile_id', profileId),
+  ]);
+  const excluded = new Set([
+    ...(completed.data ?? []).map((r) => r.activity_id),
+    ...(hidden.data ?? []).map((r) => r.activity_id),
+  ]);
+  const { data, error } = await supabase
+    .from('suggestions')
+    .select('*, activities(activity_id, name, wiki_url, description, categories(name, is_one_time))')
+    .eq('profile_id', profileId)
+    .order('suggested_at', { ascending: false });
+  if (error) throw error;
+  return (data ?? []).filter((s) => !excluded.has(s.activity_id));
+}
+
 const routes = [
   // ---- reads ---------------------------------------------------------------
   {
@@ -141,6 +174,10 @@ const routes = [
   {
     method: 'GET', pattern: /^\/api\/profiles$/,
     handler: async () => listProfiles(),
+  },
+  {
+    method: 'GET', pattern: /^\/api\/profiles\/deleted$/,
+    handler: async () => listDeletedProfiles(),
   },
   {
     method: 'GET', pattern: /^\/api\/profiles\/([0-9a-f-]{36})$/i,
@@ -195,13 +232,60 @@ const routes = [
     handler: async (_req, res, m) => {
       const profile = await getProfile(m[1]);
       if (!profile) return notFound(res, 'Profile');
+      return getVisibleSuggestions(m[1]);
+    },
+  },
+  {
+    method: 'GET', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/hidden-activities$/i,
+    handler: async (_req, res, m) => {
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
       const { data, error } = await supabase
-        .from('suggestions')
-        .select('*, activities(activity_id, name, wiki_url, description, categories(name, is_one_time))')
+        .from('hidden_activities')
+        .select('*, activities(name, categories(name, is_one_time))')
         .eq('profile_id', m[1])
-        .order('suggested_at', { ascending: false });
+        .order('hidden_at', { ascending: false });
       if (error) throw error;
       return data ?? [];
+    },
+  },
+  {
+    method: 'GET', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/history$/i,
+    handler: async (_req, res, m) => {
+      // Level 3 History page: cleared alerts, past activity logs, past sessions.
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
+      const [alerts, logs, sessions] = await Promise.all([
+        supabase
+          .from('alerts')
+          .select('*, sessions!inner(profile_id), activity_logs(log_id, activities(name))')
+          .eq('sessions.profile_id', m[1])
+          .eq('status', 'cleared')
+          .order('cleared_at', { ascending: false })
+          .limit(50),
+        supabase
+          .from('activity_logs')
+          .select('*, activities(name, wiki_url, categories(name, is_one_time)), sessions!inner(profile_id, started_at, ended_at)')
+          .eq('sessions.profile_id', m[1])
+          .not('ended_at', 'is', null)
+          .order('ended_at', { ascending: false })
+          .limit(50),
+        supabase
+          .from('sessions')
+          .select('*')
+          .eq('profile_id', m[1])
+          .not('ended_at', 'is', null)
+          .order('ended_at', { ascending: false })
+          .limit(50),
+      ]);
+      for (const [label, r] of [['alerts', alerts], ['activity logs', logs], ['sessions', sessions]]) {
+        if (r.error) return dbFail(res, r.error, `load history ${label}`);
+      }
+      return {
+        alerts: alerts.data ?? [],
+        activityLogs: logs.data ?? [],
+        sessions: sessions.data ?? [],
+      };
     },
   },
   {
@@ -339,6 +423,7 @@ const routes = [
         .from('profiles')
         .select('profile_id')
         .eq('game_username', rsn)
+        .is('deleted_at', null) // Level 3: a deleted profile frees its username
         .maybeSingle();
       if (existing) {
         return fail(res, 409, 'CONFLICT', `A profile for "${rsn}" already exists.`);
@@ -381,6 +466,78 @@ const routes = [
     },
   },
   {
+    // Level 3 US-3: soft-delete a profile after confirmation (confirmation is
+    // a UI concern). Keeps the row so it can be restored; only the 3 most
+    // recently deleted profiles are kept — older ones are removed permanently.
+    method: 'DELETE', pattern: /^\/api\/profiles\/([0-9a-f-]{36})$/i,
+    handler: async (_req, res, m) => {
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
+      if (profile.deleted_at) return fail(res, 409, 'CONFLICT', 'Profile is already deleted.');
+
+      const { error } = await supabase
+        .from('profiles')
+        .update({ deleted_at: new Date().toISOString(), is_selected: false })
+        .eq('profile_id', m[1]);
+      if (error) return dbFail(res, error, 'delete profile');
+
+      // Prune: keep only the 3 most recently deleted profiles.
+      const { data: deleted } = await supabase
+        .from('profiles')
+        .select('profile_id')
+        .not('deleted_at', 'is', null)
+        .order('deleted_at', { ascending: false });
+      const pruneIds = (deleted ?? []).slice(3).map((r) => r.profile_id);
+      if (pruneIds.length) {
+        // Hard delete cascades to sessions, logs, alerts, settings, etc.
+        await supabase.from('profiles').delete().in('profile_id', pruneIds);
+      }
+      return { profile_id: m[1], deleted: true, pruned: pruneIds.length };
+    },
+  },
+  {
+    // Level 3 US-4: restore a recently deleted profile.
+    method: 'POST', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/restore$/i,
+    handler: async (_req, res, m) => {
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
+      if (!profile.deleted_at) return fail(res, 409, 'CONFLICT', 'Profile is not deleted.');
+
+      const { error } = await supabase
+        .from('profiles')
+        .update({ deleted_at: null })
+        .eq('profile_id', m[1]);
+      if (error) return dbFail(res, error, 'restore profile');
+      return { profile_id: m[1], restored: true };
+    },
+  },
+  {
+    // Level 3 US-15: hide a suggestion — 'not_now' (until next session) or
+    // 'never' (permanent for this profile).
+    method: 'POST', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/hidden-activities$/i,
+    status: 201,
+    handler: async (req, res, m) => {
+      const profile = await getProfile(m[1]);
+      if (!profile) return notFound(res, 'Profile');
+      const body = await readBody(req);
+      const { activity_id: activityId, hide_type: hideType } = body;
+      if (!isUuid(activityId)) return badRequest(res, 'activity_id must be a UUID.');
+      if (hideType !== 'not_now' && hideType !== 'never') {
+        return badRequest(res, "hide_type must be 'not_now' or 'never'.");
+      }
+      const { data, error } = await supabase
+        .from('hidden_activities')
+        .upsert(
+          { profile_id: m[1], activity_id: activityId, hide_type: hideType, hidden_at: new Date().toISOString() },
+          { onConflict: 'profile_id,activity_id' }
+        )
+        .select('*')
+        .single();
+      if (error) return dbFail(res, error, 'hide activity');
+      return send(res, 201, data);
+    },
+  },
+  {
     method: 'PUT', pattern: /^\/api\/profiles\/([0-9a-f-]{36})\/settings$/i,
     handler: async (req, res, m) => {
       const profile = await getProfile(m[1]);
@@ -388,15 +545,20 @@ const routes = [
       const body = await readBody(req);
 
       const patch = {};
-      const allowed = ['session_limit_minutes', 'activity_threshold_minutes', 'snooze_minutes', 'alert_method'];
+      const allowed = ['session_limit_minutes', 'activity_threshold_minutes', 'snooze_minutes', 'alert_method', 'sound_enabled'];
       for (const key of allowed) {
         if (body[key] === undefined) continue;
         const v = body[key];
-        if (key === 'alert_method') {
-          if (typeof v !== 'string' || v.trim() === '') {
-            return badRequest(res, 'alert_method must be a non-empty string.');
+        if (key === 'sound_enabled') {
+          if (typeof v !== 'boolean') {
+            return badRequest(res, 'sound_enabled must be a boolean.');
           }
-          patch.alert_method = v.trim();
+          patch.sound_enabled = v;
+        } else if (key === 'alert_method') {
+          if (v !== 'popup') {
+            return badRequest(res, "alert_method must be 'popup' (Level 3 spec).");
+          }
+          patch.alert_method = v;
         } else if (key === 'session_limit_minutes') {
           if (v !== null && !isPositiveInt(v)) {
             return badRequest(res, 'session_limit_minutes must be a positive integer or null.');
@@ -467,6 +629,15 @@ const routes = [
         .select('*')
         .single();
       if (error) return dbFail(res, error, 'start session');
+
+      // Level 3: "Not now" hides an activity only until the player's NEXT
+      // session — starting a session lifts those temporary hides.
+      await supabase
+        .from('hidden_activities')
+        .delete()
+        .eq('profile_id', profileId)
+        .eq('hide_type', 'not_now');
+
       return send(res, 201, data);
     },
   },
@@ -496,6 +667,15 @@ const routes = [
         .select('*')
         .single();
       if (error) return dbFail(res, error, 'end session');
+
+      // Level 3: ending the session clears its active alerts (they move to
+      // History). [Spec rule marked "Assumed" — pending client confirmation.]
+      await supabase
+        .from('alerts')
+        .update({ status: 'cleared', cleared_at: endedAt.toISOString() })
+        .eq('session_id', m[1])
+        .eq('status', 'active');
+
       return data;
     },
   },
@@ -577,6 +757,15 @@ const routes = [
           .update({ total_minutes: newTotal })
           .eq('session_id', data.session_id);
       }
+
+      // Level 3: switching activity ends the current one — the session's
+      // active alerts are cleared (moved to History).
+      await supabase
+        .from('alerts')
+        .update({ status: 'cleared', cleared_at: endedAt.toISOString() })
+        .eq('session_id', data.session_id)
+        .eq('status', 'active');
+
       return data;
     },
   },
@@ -626,7 +815,11 @@ const routes = [
         .select('*')
         .single();
       if (error) return dbFail(res, error, 'snooze alert');
-      return data;
+
+      // Level 3 US-11: snoozing shows a suggestion for the next activity.
+      const profileId = alert.sessions?.profile_id;
+      const suggestions = profileId ? await getVisibleSuggestions(profileId) : [];
+      return { alert: data, suggestion: suggestions[0] ?? null };
     },
   },
   {

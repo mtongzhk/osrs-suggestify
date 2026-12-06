@@ -71,6 +71,19 @@ paths:
               schema: { $ref: '#/components/schemas/Profile' }
         '400': { $ref: '#/components/responses/ValidationError' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /api/profiles/deleted:
+    get:
+      tags: [profiles]
+      summary: Last 3 soft-deleted profiles, most recent first (Level 3 US-4)
+      operationId: listDeletedProfiles
+      responses:
+        '200':
+          description: Deleted profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Profile' }
   /api/profiles/{profileId}:
     get:
       tags: [profiles]
@@ -83,6 +96,98 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Profile' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [profiles]
+      summary: Soft-delete a profile (Level 3 US-3); keeps last 3 deleted for restore
+      operationId: deleteProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Profile deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string, format: uuid }
+                  deleted: { type: boolean }
+                  pruned: { type: integer, description: Older deleted profiles permanently removed }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/profiles/{profileId}/restore:
+    post:
+      tags: [profiles]
+      summary: Restore a recently deleted profile (Level 3 US-4)
+      operationId: restoreProfile
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Profile restored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string, format: uuid }
+                  restored: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/profiles/{profileId}/hidden-activities:
+    get:
+      tags: [suggestions]
+      summary: Activities hidden by this profile (Level 3 US-15)
+      operationId: listHiddenActivities
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: Hidden activity records
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HiddenActivity' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [suggestions]
+      summary: Hide an activity for this profile — 'not_now' (until next session) or 'never' (Level 3 US-15)
+      operationId: hideActivity
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [activity_id, hide_type]
+              properties:
+                activity_id: { type: string, format: uuid }
+                hide_type: { type: string, enum: [not_now, never] }
+      responses:
+        '201':
+          description: Hidden record created/upserted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HiddenActivity' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/profiles/{profileId}/history:
+    get:
+      tags: [history]
+      summary: Cleared alerts, past activity logs, and past sessions (Level 3 History page)
+      operationId: getHistory
+      parameters: [{ $ref: '#/components/parameters/ProfileId' }]
+      responses:
+        '200':
+          description: History data, newest first (max 50 each)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts: { type: array, items: { $ref: '#/components/schemas/Alert' } }
+                  activityLogs: { type: array, items: { $ref: '#/components/schemas/ActivityLog' } }
+                  sessions: { type: array, items: { $ref: '#/components/schemas/Session' } }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/profiles/{profileId}/select:
     post:
@@ -127,7 +232,11 @@ paths:
                   description: Snooze duration in minutes (US-9)
                 alert_method:
                   type: string
-                  enum: [banner, notification, sound, banner+sound]
+                  enum: [popup]
+                  description: Level 3 — pop-up notification
+                sound_enabled:
+                  type: boolean
+                  description: Whether alerts play a ding sound
       responses:
         '200':
           description: Updated settings row
@@ -331,7 +440,7 @@ paths:
   /api/alerts/{alertId}/snooze:
     post:
       tags: [alerts]
-      summary: Snooze an alert — unlimited per spec (US-9)
+      summary: Snooze an alert — unlimited per spec (US-9); returns a next-activity suggestion (Level 3 US-11)
       operationId: snoozeAlert
       parameters:
         - name: alertId
@@ -350,10 +459,16 @@ paths:
                   description: Override; defaults to the profile's snooze_minutes setting
       responses:
         '200':
-          description: Alert with incremented snooze_count and new snoozed_until
+          description: Snoozed alert plus the top visible suggestion for the profile
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Alert' }
+              schema:
+                type: object
+                properties:
+                  alert: { $ref: '#/components/schemas/Alert' }
+                  suggestion:
+                    allOf: [{ $ref: '#/components/schemas/Suggestion' }]
+                    nullable: true
         '400': { $ref: '#/components/responses/ValidationError' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/completed-activities:
@@ -421,6 +536,7 @@ components:
         display_name: { type: string }
         created_at: { type: string, format: date-time }
         is_selected: { type: boolean }
+        deleted_at: { type: string, format: date-time, nullable: true }
         settings:
           allOf: [{ $ref: '#/components/schemas/Settings' }]
           nullable: true
@@ -432,7 +548,8 @@ components:
         session_limit_minutes: { type: integer, nullable: true }
         activity_threshold_minutes: { type: integer, default: 180 }
         snooze_minutes: { type: integer }
-        alert_method: { type: string }
+        alert_method: { type: string, enum: [popup] }
+        sound_enabled: { type: boolean, default: true }
     Category:
       type: object
       properties:
@@ -487,6 +604,17 @@ components:
         triggered_at: { type: string, format: date-time }
         snooze_count: { type: integer }
         snoozed_until: { type: string, format: date-time, nullable: true }
+        status: { type: string, enum: [active, cleared], default: active }
+        cleared_at: { type: string, format: date-time, nullable: true }
+    HiddenActivity:
+      type: object
+      properties:
+        hidden_id: { type: string, format: uuid }
+        profile_id: { type: string, format: uuid }
+        activity_id: { type: string, format: uuid }
+        hide_type: { type: string, enum: [not_now, never] }
+        hidden_at: { type: string, format: date-time }
+        activities: { $ref: '#/components/schemas/Activity' }
     Suggestion:
       type: object
       properties:

@@ -3,12 +3,16 @@ import { api, ApiError } from './api.js';
 // ---------- shared state ----------
 const state = {
   profiles: [],
-  profile: null,        // currently selected profile object (with settings)
-  activities: [],       // all activities with embedded categories
+  deletedProfiles: [],
+  profile: null,
+  activities: [],
   categories: [],
   tracker: { session: null, currentActivity: null, alerts: [] },
-  tickHandle: null,
-  refreshHandle: null,
+  history: null,
+  historyTab: 'alerts',
+  popupAlertId: null,      // alert_id currently shown in the pop-up
+  popupSuggestion: null,   // suggestion offered by the pop-up (after snooze)
+  snoozedPopupIds: new Set(), // alerts snoozed/dismissed this session — don't re-pop
 };
 
 const $ = (id) => document.getElementById(id);
@@ -44,25 +48,215 @@ function fmtDateTime(iso) {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? '–' : d.toLocaleString();
 }
+function minutesToHM(total) {
+  total = Math.max(0, Math.round(total));
+  return { h: Math.floor(total / 60), m: total % 60 };
+}
+function hmToMinutes(hRaw, mRaw) {
+  const h = hRaw.trim() === '' ? 0 : Number(hRaw);
+  const m = mRaw.trim() === '' ? 0 : Number(mRaw);
+  if (!Number.isInteger(h) || h < 0 || !Number.isInteger(m) || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+function fmtHM(totalMinutes) {
+  if (totalMinutes === null || totalMinutes === undefined) return '–';
+  const { h, m } = minutesToHM(totalMinutes);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+// ---------- ding sound (WebAudio, no assets) ----------
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+}
+function playDing() {
+  ensureAudio();
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  for (const [freq, t] of [[880, 0], [660, 0.18]]) {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now + t);
+    gain.gain.exponentialRampToValueAtTime(0.25, now + t + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + t + 0.35);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(now + t);
+    osc.stop(now + t + 0.4);
+  }
+}
+// Prime audio on first user gesture (browser autoplay policy).
+window.addEventListener('pointerdown', ensureAudio, { once: true });
+window.addEventListener('keydown', ensureAudio, { once: true });
+
+// ---------- confirm modal ----------
+let confirmResolver = null;
+function confirmDialog(title, text, okLabel = 'Confirm') {
+  $('confirm-title').textContent = title;
+  $('confirm-text').textContent = text;
+  $('confirm-ok').textContent = okLabel;
+  $('confirm-modal').classList.remove('hidden');
+  return new Promise((resolve) => { confirmResolver = resolve; });
+}
+function closeConfirm(result) {
+  $('confirm-modal').classList.add('hidden');
+  if (confirmResolver) { confirmResolver(result); confirmResolver = null; }
+}
+$('confirm-ok').addEventListener('click', () => closeConfirm(true));
+$('confirm-cancel').addEventListener('click', () => closeConfirm(false));
+$('confirm-modal').addEventListener('click', (e) => { if (e.target.id === 'confirm-modal') closeConfirm(false); });
+
+// ---------- alert pop-up ----------
+function isAlertActive(alert) {
+  if (alert.status && alert.status !== 'active') return false;
+  if (!alert.snoozed_until) return true;
+  return new Date(alert.snoozed_until).getTime() <= Date.now();
+}
+function alertActivityName(alert) {
+  return alert.activity_logs?.activities?.name ?? 'an activity';
+}
+function alertMessage(alert) {
+  if (alert.alert_type === 'session_limit') {
+    return `Session limit reached — you set a limit and it has passed (${fmtDateTime(alert.triggered_at)}).`;
+  }
+  return `You've been on ${alertActivityName(alert)} past your activity threshold.`;
+}
+function showAlertPopup(alert, suggestion) {
+  state.popupAlertId = alert.alert_id;
+  state.popupSuggestion = suggestion ?? null;
+  $('alert-popup').classList.toggle('session-alert', alert.alert_type === 'session_limit');
+  $('alert-popup-title').textContent = alert.alert_type === 'session_limit' ? 'Session limit reached' : 'Activity threshold reached';
+  $('alert-popup-text').textContent = alertMessage(alert);
+  const suggBox = $('alert-popup-suggestion');
+  if (suggestion?.activities) {
+    suggBox.classList.remove('hidden');
+    suggBox.replaceChildren(
+      el('strong', null, `Suggested next: ${suggestion.activities.name}`),
+      el('div', 'reason', suggestion.reason ?? ''),
+    );
+    $('alert-popup-start').classList.remove('hidden');
+    $('alert-popup-start').dataset.activityId = suggestion.activity_id;
+  } else {
+    suggBox.classList.add('hidden');
+    suggBox.replaceChildren();
+    $('alert-popup-start').classList.add('hidden');
+  }
+  $('alert-popup').classList.remove('hidden');
+  if (state.profile?.settings?.sound_enabled !== false) playDing();
+}
+function hideAlertPopup() {
+  $('alert-popup').classList.add('hidden');
+  state.popupAlertId = null;
+  state.popupSuggestion = null;
+}
+$('alert-popup-dismiss').addEventListener('click', () => {
+  if (state.popupAlertId) state.snoozedPopupIds.add(state.popupAlertId);
+  hideAlertPopup();
+});
+$('alert-popup-snooze').addEventListener('click', async () => {
+  const id = state.popupAlertId;
+  if (!id) return hideAlertPopup();
+  $('alert-popup-snooze').disabled = true;
+  try {
+    const res = await api.snoozeAlert(id);
+    state.snoozedPopupIds.add(id);
+    // Level 3: snoozing shows a suggestion for the next activity.
+    showAlertPopup(res.alert ?? { alert_id: id, alert_type: 'activity_threshold', triggered_at: new Date().toISOString() }, res.suggestion);
+    await refreshTracker();
+  } catch (err) {
+    showError('tracker-error', err);
+    hideAlertPopup();
+  } finally {
+    $('alert-popup-snooze').disabled = false;
+  }
+});
+$('alert-popup-start').addEventListener('click', async () => {
+  const activityId = $('alert-popup-start').dataset.activityId;
+  const { session } = state.tracker;
+  if (!activityId || !session) return hideAlertPopup();
+  try {
+    if (state.tracker.currentActivity) await api.endActivityLog(state.tracker.currentActivity.log_id);
+    await api.startActivityLog(session.session_id, activityId);
+    hideAlertPopup();
+    await refreshTracker();
+    api.evaluate(state.profile.profile_id).then(refreshTracker).catch(() => {});
+  } catch (err) {
+    showError('tracker-error', err);
+  }
+});
+
+// Decide whether the pop-up should appear for the newest active alert.
+function maybeShowPopup() {
+  if (state.popupAlertId) return; // already open
+  const active = state.tracker.alerts.filter(isAlertActive);
+  if (!active.length) return;
+  const newest = active[0]; // alerts ordered triggered_at desc
+  if (state.snoozedPopupIds.has(newest.alert_id)) return;
+  showAlertPopup(newest, null);
+}
 
 // ---------- profile selection ----------
 async function refreshProfiles() {
-  state.profiles = await api.listProfiles();
-  // Keep current selection if it still exists, else prefer is_selected, else first.
+  const [profiles, deleted] = await Promise.all([api.listProfiles(), api.listDeletedProfiles()]);
+  state.profiles = profiles;
+  state.deletedProfiles = deleted;
   const keep = state.profile?.profile_id;
   state.profile =
-    state.profiles.find((p) => p.profile_id === keep) ??
-    state.profiles.find((p) => p.is_selected) ??
-    state.profiles[0] ??
+    profiles.find((p) => p.is_selected) ??
+    profiles.find((p) => p.profile_id === keep) ??
+    profiles[0] ??
     null;
-  const chip = $('profile-chip');
-  if (state.profile) {
-    chip.textContent = state.profile.display_name ?? state.profile.game_username;
-    chip.classList.remove('hidden');
-  } else {
-    chip.classList.add('hidden');
-  }
+  renderProfileChip();
 }
+
+function renderProfileChip() {
+  const chip = $('profile-chip');
+  if (!state.profile) {
+    chip.classList.add('hidden');
+    return;
+  }
+  chip.classList.remove('hidden');
+  chip.textContent = `◈ ${state.profile.display_name ?? state.profile.game_username}`;
+}
+
+$('profile-chip').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const sw = $('profile-switcher');
+  if (!sw.classList.contains('hidden')) { sw.classList.add('hidden'); return; }
+  sw.replaceChildren();
+  if (state.profiles.length === 0) {
+    sw.appendChild(el('div', 'sw-empty', 'No profiles yet'));
+  }
+  for (const p of state.profiles) {
+    const b = el('button');
+    const nameRow = el('div', 'sw-name');
+    nameRow.textContent = p.display_name ?? p.game_username;
+    if (p.is_selected) nameRow.appendChild(document.createTextNode(' '));
+    if (p.is_selected) nameRow.appendChild(el('span', 'badge selected', 'current'));
+    b.appendChild(nameRow);
+    b.appendChild(el('div', 'sw-sub', p.game_username));
+    b.addEventListener('click', async () => {
+      sw.classList.add('hidden');
+      if (p.profile_id === state.profile?.profile_id) return;
+      try {
+        await api.selectProfile(p.profile_id);
+        await refreshProfiles();
+        await route();
+      } catch (err) { showError('tracker-error', err); }
+    });
+    sw.appendChild(b);
+  }
+  sw.classList.remove('hidden');
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#profile-switcher') && !e.target.closest('#profile-chip')) {
+    $('profile-switcher').classList.add('hidden');
+  }
+});
 
 async function ensureData() {
   const [activities, categories] = await Promise.all([api.listActivities(), api.listCategories()]);
@@ -71,48 +265,35 @@ async function ensureData() {
 }
 
 // ---------- Activity Tracker ----------
-function isAlertActive(alert) {
-  if (!alert.snoozed_until) return true;
-  return new Date(alert.snoozed_until).getTime() <= Date.now();
-}
-
-function alertActivityName(alert) {
-  return alert.activity_logs?.activities?.name ?? 'an activity';
-}
-
-function renderAlerts() {
-  const area = $('alerts-area');
+function renderCurrentAlert() {
+  const area = $('current-alert-area');
   area.replaceChildren();
   const active = state.tracker.alerts.filter(isAlertActive);
-  for (const alert of active) {
-    const isSession = alert.alert_type === 'session_limit';
-    const card = el('div', `alert${isSession ? ' session' : ''}`);
-    const text = el('div', 'alert-text');
-    if (isSession) {
-      text.append(
-        el('strong', null, 'Session limit reached — '),
-        document.createTextNode(`you set a limit and it has passed (${fmtDateTime(alert.triggered_at)}).`),
-      );
-    } else {
-      text.append(
-        el('strong', null, `${alertActivityName(alert)} — `),
-        document.createTextNode('you have been on this activity past your threshold.'),
-      );
+  if (!active.length) return;
+  const alert = active[0]; // most recent
+  const isSession = alert.alert_type === 'session_limit';
+  const card = el('div', `current-alert${isSession ? ' session' : ''}`);
+  const text = el('div');
+  text.style.flex = '1';
+  text.append(
+    el('strong', null, isSession ? 'Session limit reached — ' : `${alertActivityName(alert)} — `),
+    document.createTextNode(isSession
+      ? `your session limit has passed (${fmtDateTime(alert.triggered_at)}).`
+      : 'you have been on this activity past your threshold.'),
+  );
+  const snoozeBtn = el('button', 'small secondary', 'Snooze');
+  snoozeBtn.addEventListener('click', async () => {
+    snoozeBtn.disabled = true;
+    try {
+      await api.snoozeAlert(alert.alert_id);
+      await refreshTracker();
+    } catch (err) {
+      showError('tracker-error', err);
+      snoozeBtn.disabled = false;
     }
-    const snoozeBtn = el('button', 'small secondary', 'Snooze');
-    snoozeBtn.addEventListener('click', async () => {
-      snoozeBtn.disabled = true;
-      try {
-        await api.snoozeAlert(alert.alert_id);
-        await refreshTracker();
-      } catch (err) {
-        showError('tracker-error', err);
-        snoozeBtn.disabled = false;
-      }
-    });
-    card.append(text, snoozeBtn);
-    area.appendChild(card);
-  }
+  });
+  card.append(text, snoozeBtn);
+  area.appendChild(card);
 }
 
 function renderSessionActions() {
@@ -136,6 +317,8 @@ function renderSessionActions() {
   }
   const btn = el('button', 'danger', 'End session');
   btn.addEventListener('click', async () => {
+    const ok = await confirmDialog('End session?', 'This ends your current play session and records its total time.');
+    if (!ok) return;
     btn.disabled = true;
     try {
       await api.endSession(session.session_id);
@@ -151,14 +334,13 @@ function renderSessionActions() {
 function renderActivityControls() {
   const select = $('activity-select');
   const switchBtn = $('activity-switch-btn');
-  const { session, currentActivity } = state.tracker;
+  const { session } = state.tracker;
 
   select.replaceChildren();
   const placeholder = el('option', null, session ? 'Choose an activity…' : 'Start a session first');
   placeholder.value = '';
   select.appendChild(placeholder);
 
-  // Group activities by category for readability.
   const byCat = new Map();
   for (const a of state.activities) {
     const catName = a.categories?.name ?? 'Other';
@@ -190,7 +372,6 @@ async function refreshTracker() {
     currentActivity: trackerState.currentActivity,
     alerts,
   };
-  // Keep the activity <select> in sync without wiping the user's choice.
   const prev = $('activity-select').value;
   renderActivityControls();
   if (prev && [...$('activity-select').options].some((o) => o.value === prev)) {
@@ -198,46 +379,47 @@ async function refreshTracker() {
   }
   $('activity-switch-btn').disabled = !state.tracker.session || !$('activity-select').value;
   renderSessionActions();
-  renderAlerts();
+  renderCurrentAlert();
   updateTimers();
+  maybeShowPopup();
 }
 
 function updateTimers() {
   const { session, currentActivity } = state.tracker;
-  const sessionTimer = $('session-timer');
-  const activityTimer = $('activity-timer');
-  const activityName = $('activity-name');
-  const limitNote = $('session-limit-note');
+  const limit = state.profile?.settings?.session_limit_minutes ?? null;
 
   if (!session) {
-    sessionTimer.textContent = '–';
-    limitNote.classList.add('hidden');
+    $('session-timer').textContent = '–';
+    $('session-progress').style.width = '0%';
+    $('session-progress').classList.remove('over');
+    $('session-limit-note').classList.add('hidden');
   } else {
     const elapsed = session.ended_at ? session.total_minutes : minutesSince(session.started_at);
-    sessionTimer.textContent = fmtDuration(elapsed);
-    const limit = state.profile?.settings?.session_limit_minutes;
+    $('session-timer').textContent = fmtDuration(elapsed);
     if (limit) {
       const pct = Math.min(100, Math.round((elapsed / limit) * 100));
-      limitNote.textContent = `Session limit: ${limit} min (${pct}% used)`;
-      limitNote.classList.toggle('hidden', pct < 100);
-      if (pct >= 100) limitNote.style.color = 'var(--danger)';
-      else limitNote.style.color = '';
+      $('session-progress').style.width = `${pct}%`;
+      $('session-progress').classList.toggle('over', pct >= 100);
+      $('session-limit-note').textContent = `Limit ${fmtHM(limit)} — ${pct}% used`;
+      $('session-limit-note').classList.remove('hidden');
     } else {
-      limitNote.classList.add('hidden');
+      $('session-progress').style.width = '0%';
+      $('session-limit-note').classList.add('hidden');
     }
   }
 
   if (!currentActivity) {
-    activityName.textContent = 'No activity';
-    activityTimer.textContent = '–';
+    $('activity-name').textContent = 'No activity';
+    $('activity-timer').textContent = '–';
+    $('activity-threshold-note').textContent = '';
   } else {
-    activityName.textContent = currentActivity.activities?.name ?? 'Unknown activity';
+    $('activity-name').textContent = currentActivity.activities?.name ?? 'Unknown activity';
     const mins = currentActivity.ended_at
       ? currentActivity.elapsed_minutes
       : minutesSince(currentActivity.started_at);
-    activityTimer.textContent = fmtDuration(mins);
+    $('activity-timer').textContent = fmtDuration(mins);
     const threshold = state.profile?.settings?.activity_threshold_minutes ?? 180;
-    activityTimer.title = `Alert threshold: ${threshold} min`;
+    $('activity-threshold-note').textContent = `Alert threshold: ${fmtHM(threshold)}`;
   }
 }
 
@@ -245,10 +427,9 @@ async function renderTracker() {
   clearError('tracker-error');
   $('tracker-no-profile').classList.toggle('hidden', !!state.profile);
   $('tracker-body').classList.toggle('hidden', !state.profile);
-  if (!state.profile) return;
+  if (!state.profile) { hideAlertPopup(); return; }
   try {
     await refreshTracker();
-    // Evaluate thresholds now (main process also does this every 30s).
     api.evaluate(state.profile.profile_id).then(refreshTracker).catch(() => {});
   } catch (err) {
     showError('tracker-error', err);
@@ -265,19 +446,17 @@ async function renderProfiles() {
   const list = $('profile-list');
   list.replaceChildren();
   for (const p of state.profiles) {
-    const card = el('div', 'card profile-card');
+    const card = el('div', 'panel profile-card');
+    card.style.padding = '0.7rem 0.9rem';
     const info = el('div');
     const nameRow = el('div');
-    nameRow.append(
-      el('strong', null, p.display_name ?? p.game_username),
-      document.createTextNode(' '),
-    );
+    nameRow.append(el('strong', null, p.display_name ?? p.game_username), document.createTextNode(' '));
     if (p.is_selected) nameRow.appendChild(el('span', 'badge selected', 'Selected'));
     const s = p.settings;
     const meta = el('div', 'meta',
       `Account: ${p.game_username}` +
-      (s ? ` · Threshold ${s.activity_threshold_minutes ?? 180}m · ` +
-           (s.session_limit_minutes ? `Session limit ${s.session_limit_minutes}m` : 'No session limit') : ''));
+      (s ? ` · Threshold ${fmtHM(s.activity_threshold_minutes ?? 180)} · ` +
+           (s.session_limit_minutes ? `Session limit ${fmtHM(s.session_limit_minutes)}` : 'No session limit') : ''));
     info.append(nameRow, meta);
 
     const actions = el('div', 'row');
@@ -294,11 +473,58 @@ async function renderProfiles() {
       });
       actions.appendChild(sel);
     }
+    const del = el('button', 'small danger', 'Delete');
+    del.addEventListener('click', async () => {
+      const ok = await confirmDialog(
+        `Delete profile "${p.display_name ?? p.game_username}"?`,
+        'The profile and its history will be hidden. You can restore it from Recently deleted (last 3 only).',
+        'Delete',
+      );
+      if (!ok) return;
+      del.disabled = true;
+      try {
+        await api.deleteProfile(p.profile_id);
+        await refreshProfiles();
+        await renderProfiles();
+        if (state.profile?.profile_id === p.profile_id) await route();
+      } catch (err) { showError('profiles-error', err); del.disabled = false; }
+    });
+    actions.appendChild(del);
     card.append(info, actions);
     list.appendChild(card);
   }
   if (state.profiles.length === 0) {
     list.appendChild(el('p', 'empty', 'No profiles yet — create one above.'));
+  }
+
+  const dlist = $('deleted-list');
+  dlist.replaceChildren();
+  if (state.deletedProfiles.length === 0) {
+    dlist.appendChild(el('p', 'empty', 'Nothing deleted.'));
+  }
+  for (const p of state.deletedProfiles) {
+    const card = el('div', 'panel profile-card');
+    card.style.padding = '0.7rem 0.9rem';
+    const info = el('div');
+    info.append(
+      el('strong', null, p.display_name ?? p.game_username),
+      document.createTextNode(' '),
+      el('span', 'badge', `deleted ${fmtDateTime(p.deleted_at)}`),
+    );
+    const actions = el('div', 'row');
+    actions.style.marginTop = '0';
+    const res = el('button', 'small secondary', 'Restore');
+    res.addEventListener('click', async () => {
+      res.disabled = true;
+      try {
+        await api.restoreProfile(p.profile_id);
+        await refreshProfiles();
+        await renderProfiles();
+      } catch (err) { showError('profiles-error', err); res.disabled = false; }
+    });
+    actions.appendChild(res);
+    card.append(info, actions);
+    dlist.appendChild(card);
   }
 }
 
@@ -314,7 +540,7 @@ async function renderSuggestions() {
   try {
     const suggestions = await api.listSuggestions(state.profile.profile_id);
     if (suggestions.length === 0) {
-      list.appendChild(el('p', 'empty', 'No suggestions yet.'));
+      list.appendChild(el('p', 'empty', 'No suggestions right now — everything recommended has been completed or hidden.'));
       return;
     }
     for (const s of suggestions) {
@@ -332,26 +558,136 @@ async function renderSuggestions() {
       main.append(titleRow, el('div', 'reason', s.reason));
       row.appendChild(main);
 
+      const actions = el('div', 'sugg-actions');
       if (cat?.is_one_time) {
-        const btn = el('button', 'small secondary', 'Mark completed');
-        btn.addEventListener('click', async () => {
-          btn.disabled = true;
+        const done = el('button', 'small secondary', 'Mark completed');
+        done.addEventListener('click', async () => {
+          done.disabled = true;
           try {
             await api.markCompleted(state.profile.profile_id, s.activity_id);
             await renderSuggestions();
-          } catch (err) {
-            showError('suggestions-error', err);
-            btn.disabled = false;
-          }
+          } catch (err) { showError('suggestions-error', err); done.disabled = false; }
         });
-        row.appendChild(btn);
+        actions.appendChild(done);
       }
+      const notNow = el('button', 'small secondary', 'Not now');
+      notNow.title = 'Hide until your next session';
+      notNow.addEventListener('click', () => hideSuggestion(s, 'not_now', notNow));
+      const never = el('button', 'small secondary', 'Never show again');
+      never.addEventListener('click', () => hideSuggestion(s, 'never', never));
+      actions.append(notNow, never);
+      row.appendChild(actions);
       list.appendChild(row);
     }
   } catch (err) { showError('suggestions-error', err); }
 }
 
+async function hideSuggestion(s, hideType, btn) {
+  btn.disabled = true;
+  try {
+    await api.hideActivity(state.profile.profile_id, s.activity_id, hideType);
+    await renderSuggestions();
+  } catch (err) {
+    showError('suggestions-error', err);
+    btn.disabled = false;
+  }
+}
+
+// ---------- History ----------
+function histTable(headers, rowsHtml) {
+  const table = el('table', 'hist');
+  const thead = el('thead');
+  const tr = el('tr');
+  for (const h of headers) tr.appendChild(el('th', null, h));
+  thead.appendChild(tr);
+  table.appendChild(thead);
+  const tbody = el('tbody');
+  if (rowsHtml.length === 0) {
+    const tr2 = el('tr');
+    const td = el('td', 'muted', 'No records.');
+    td.colSpan = headers.length;
+    tr2.appendChild(td);
+    tbody.appendChild(tr2);
+  }
+  for (const cells of rowsHtml) {
+    const tr2 = el('tr');
+    for (const c of cells) tr2.appendChild(el('td', null, c));
+    tbody.appendChild(tr2);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+
+async function renderHistory() {
+  clearError('history-error');
+  $('history-no-profile').classList.toggle('hidden', !!state.profile);
+  $('history-body').classList.toggle('hidden', !state.profile);
+  if (!state.profile) return;
+  try {
+    state.history = await api.getHistory(state.profile.profile_id);
+  } catch (err) { showError('history-error', err); return; }
+
+  const h = state.history;
+  // Past alerts
+  $('history-alerts').replaceChildren(histTable(
+    ['When cleared', 'Type', 'Activity', 'Snoozes'],
+    h.alerts.map((a) => [
+      fmtDateTime(a.cleared_at ?? a.triggered_at),
+      a.alert_type === 'session_limit' ? 'Session limit' : 'Activity threshold',
+      a.activity_logs?.activities?.name ?? '–',
+      String(a.snooze_count ?? 0),
+    ]),
+  ));
+  // Past activities
+  $('history-activities').replaceChildren(histTable(
+    ['Activity', 'Category', 'Started', 'Ended', 'Elapsed'],
+    h.activityLogs.map((l) => [
+      l.activities?.name ?? 'Unknown',
+      l.activities?.categories?.name ?? '–',
+      fmtDateTime(l.started_at),
+      fmtDateTime(l.ended_at),
+      fmtHM(l.elapsed_minutes ?? minutesSince(l.started_at)),
+    ]),
+  ));
+  // Past sessions
+  $('history-sessions').replaceChildren(histTable(
+    ['Started', 'Ended', 'Total'],
+    h.sessions.map((s) => [
+      fmtDateTime(s.started_at),
+      fmtDateTime(s.ended_at),
+      fmtHM(s.total_minutes),
+    ]),
+  ));
+  switchHistoryTab(state.historyTab);
+}
+
+function switchHistoryTab(tab) {
+  state.historyTab = tab;
+  for (const b of document.querySelectorAll('#view-history .tabs button')) {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  }
+  $('history-alerts').classList.toggle('hidden', tab !== 'alerts');
+  $('history-activities').classList.toggle('hidden', tab !== 'activities');
+  $('history-sessions').classList.toggle('hidden', tab !== 'sessions');
+}
+
 // ---------- Settings ----------
+function setHM(prefix, totalMinutes, allowEmpty) {
+  const { h, m } = minutesToHM(totalMinutes ?? 0);
+  $(prefix + '-h').value = totalMinutes === null || totalMinutes === undefined ? '' : h;
+  $(prefix + '-m').value = totalMinutes === null || totalMinutes === undefined ? '' : m;
+}
+function getHM(prefix, { required }) {
+  const hRaw = $(prefix + '-h').value;
+  const mRaw = $(prefix + '-m').value;
+  if (hRaw.trim() === '' && mRaw.trim() === '') {
+    return required ? { ok: false } : { ok: true, value: null };
+  }
+  const mins = hmToMinutes(hRaw, mRaw);
+  if (mins === null || (required && mins <= 0)) return { ok: false };
+  return { ok: true, value: mins };
+}
+
 async function renderSettings() {
   clearError('settings-error'); $('settings-ok').classList.add('hidden'); $('settings-status').textContent = '';
   const s = state.profile?.settings;
@@ -359,39 +695,32 @@ async function renderSettings() {
   $('settings-card').classList.toggle('hidden', !state.profile);
   if (!state.profile) return;
   $('settings-profile-name').textContent = `Profile: ${state.profile.display_name ?? state.profile.game_username}`;
-  $('set-session-limit').value = s?.session_limit_minutes ?? '';
-  $('set-activity-threshold').value = s?.activity_threshold_minutes ?? 180;
-  $('set-snooze').value = s?.snooze_minutes ?? 15;
-  $('set-alert-method').value = s?.alert_method ?? 'banner';
-}
-
-function parseLimitInput(raw) {
-  const t = raw.trim();
-  if (t === '') return { ok: true, value: null };
-  const n = Number(t);
-  if (!Number.isInteger(n) || n <= 0) return { ok: false };
-  return { ok: true, value: n };
+  setHM('set-session-limit', s?.session_limit_minutes, true);
+  setHM('set-activity-threshold', s?.activity_threshold_minutes ?? 180, true);
+  setHM('set-snooze', s?.snooze_minutes ?? 15, true);
+  $('set-sound-enabled').checked = s?.sound_enabled !== false;
 }
 
 async function saveSettings() {
   clearError('settings-error'); $('settings-ok').classList.add('hidden'); $('settings-status').textContent = '';
-  const sessionLimit = parseLimitInput($('set-session-limit').value);
-  const threshold = parseLimitInput($('set-activity-threshold').value);
-  const snooze = parseLimitInput($('set-snooze').value);
-  if (!sessionLimit.ok || !threshold.ok || !snooze.ok || threshold.value === null) {
-    return showError('settings-error', 'Limits must be positive whole minutes. Threshold and snooze are required; session limit may be empty (no limit).');
+  const sessionLimit = getHM('set-session-limit', { required: false });
+  const threshold = getHM('set-activity-threshold', { required: true });
+  const snooze = getHM('set-snooze', { required: true });
+  if (!sessionLimit.ok || !threshold.ok || !snooze.ok) {
+    return showError('settings-error', 'Enter whole hours and minutes (0–59). Threshold and snooze are required; session limit may be empty (no limit).');
   }
   const patch = {
     session_limit_minutes: sessionLimit.value,
     activity_threshold_minutes: threshold.value,
     snooze_minutes: snooze.value,
-    alert_method: $('set-alert-method').value,
+    alert_method: 'popup',
+    sound_enabled: $('set-sound-enabled').checked,
   };
   $('settings-save').disabled = true;
   $('settings-status').textContent = 'Saving…';
   try {
     await api.updateSettings(state.profile.profile_id, patch);
-    await refreshProfiles();          // reload settings into state.profile
+    await refreshProfiles();
     await renderSettings();
     $('settings-ok').textContent = 'Settings saved.';
     $('settings-ok').classList.remove('hidden');
@@ -408,27 +737,28 @@ const VIEWS = {
   tracker: renderTracker,
   profiles: renderProfiles,
   suggestions: renderSuggestions,
+  history: renderHistory,
   settings: renderSettings,
 };
+const VIEW_IDS = {
+  tracker: 'view-tracker', profiles: 'view-profiles', suggestions: 'view-suggestions',
+  history: 'view-history', settings: 'view-settings',
+};
 
-function route() {
+async function route() {
   const hash = location.hash.replace(/^#\/?/, '') || 'tracker';
   const name = VIEWS[hash] ? hash : 'tracker';
-  for (const [key, viewEl] of Object.entries({
-    tracker: $('view-tracker'), profiles: $('view-profiles'),
-    suggestions: $('view-suggestions'), settings: $('view-settings'),
-  })) {
-    viewEl.classList.toggle('hidden', key !== name);
+  for (const [key, id] of Object.entries(VIEW_IDS)) {
+    $(id).classList.toggle('hidden', key !== name);
   }
   for (const a of document.querySelectorAll('nav a[data-route]')) {
     a.classList.toggle('active', a.dataset.route === name);
   }
-  VIEWS[name]();
+  await VIEWS[name]();
 }
 
 // ---------- boot ----------
 async function init() {
-  // Profile form
   $('profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     clearError('profile-form-error');
@@ -447,7 +777,6 @@ async function init() {
     }
   });
 
-  // Activity controls
   $('activity-select').addEventListener('change', () => {
     $('activity-switch-btn').disabled = !state.tracker.session || !$('activity-select').value;
   });
@@ -457,6 +786,7 @@ async function init() {
     if (!session || !activityId) return;
     $('activity-switch-btn').disabled = true;
     try {
+      // Level 3 US-7: switching ends the current activity and starts the new one.
       if (currentActivity) await api.endActivityLog(currentActivity.log_id);
       await api.startActivityLog(session.session_id, activityId);
       await refreshTracker();
@@ -467,15 +797,17 @@ async function init() {
     }
   });
 
+  for (const b of document.querySelectorAll('#view-history .tabs button')) {
+    b.addEventListener('click', () => switchHistoryTab(b.dataset.tab));
+  }
+
   $('settings-save').addEventListener('click', saveSettings);
 
-  // Load reference data + profiles once, then route.
   try {
     await ensureData();
     await refreshProfiles();
   } catch (err) {
-    // Show a global-ish error on every view's error slot.
-    for (const id of ['tracker-error', 'profiles-error', 'suggestions-error', 'settings-error']) {
+    for (const id of ['tracker-error', 'profiles-error', 'suggestions-error', 'history-error', 'settings-error']) {
       showError(id, err);
     }
   }
@@ -483,9 +815,8 @@ async function init() {
   window.addEventListener('hashchange', route);
   route();
 
-  // Live timer tick (display only) + periodic data refresh on the tracker.
-  state.tickHandle = setInterval(() => { if (state.tracker.session || state.tracker.currentActivity) updateTimers(); }, 1000);
-  state.refreshHandle = setInterval(() => {
+  setInterval(() => { if (state.tracker.session || state.tracker.currentActivity) updateTimers(); }, 1000);
+  setInterval(() => {
     const hash = location.hash || '#/tracker';
     if (hash.includes('tracker') && state.profile) {
       refreshTracker().catch((err) => showError('tracker-error', err));
