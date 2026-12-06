@@ -33,6 +33,7 @@ loadEnvFile(path.join(__dirname, '.env'));
 
 const PORT = Number(process.env.API_PORT || 8787);
 const HOST = '127.0.0.1'; // localhost only — never expose on the network
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
 const { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY } = process.env;
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
@@ -48,7 +49,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
 // --- helpers ----------------------------------------------------------------
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Origin': CORS_ORIGIN,
   'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
@@ -660,13 +661,39 @@ const routes = [
   },
 ];
 
-// --- server ------------------------------------------------------------------
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${HOST}:${PORT}`);
+// --- request dispatch --------------------------------------------------------
+// Shared by the local node:http server and the AWS Lambda handler. Route
+// handlers write through a minimal res shim so the same code path serves both.
+
+function createResCapture() {
+  return {
+    statusCode: 200,
+    headers: {},
+    body: undefined,
+    writableEnded: false,
+    writeHead(status, headers) {
+      this.statusCode = status;
+      if (headers) Object.assign(this.headers, headers);
+      return this;
+    },
+    end(payload) {
+      this.writableEnded = true;
+      this.body = payload;
+      return this;
+    },
+  };
+}
+
+// req: anything async-iterable of body chunks with .method and .url
+// (node IncomingMessage, or a Lambda event shim). Returns the captured response.
+export async function dispatchRequest(req) {
+  const url = new URL(req.url, 'http://api.local');
+  const res = createResCapture();
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, CORS_HEADERS);
-    return res.end();
+    res.end();
+    return res;
   }
 
   try {
@@ -679,7 +706,7 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded && result !== undefined) {
         send(res, route.status ?? 200, result);
       }
-      return;
+      return res;
     }
     fail(res, 404, 'NOT_FOUND', `No route for ${req.method} ${url.pathname}`);
   } catch (err) {
@@ -688,8 +715,26 @@ const server = http.createServer(async (req, res) => {
     console.error('[api] unhandled error:', err);
     fail(res, 500, 'INTERNAL', 'Internal server error.');
   }
-});
+  return res;
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(`OSRS Suggestify API listening on http://${HOST}:${PORT}`);
-});
+// --- local server ------------------------------------------------------------
+// Skipped under AWS Lambda (AWS_LAMBDA_FUNCTION_NAME is set there); the
+// api/lambda.mjs handler uses dispatchRequest directly.
+if (!process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const out = await dispatchRequest(req);
+      res.writeHead(out.statusCode, out.headers);
+      res.end(out.body);
+    } catch (err) {
+      console.error('[api] unhandled error:', err);
+      res.writeHead(500, { ...JSON_HEADERS, ...CORS_HEADERS });
+      res.end(JSON.stringify({ error: { code: 'INTERNAL', message: 'Internal server error.' } }));
+    }
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`OSRS Suggestify API listening on http://${HOST}:${PORT}`);
+  });
+}

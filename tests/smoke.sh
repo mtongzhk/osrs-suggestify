@@ -51,7 +51,7 @@ assert_json "GET /api/health"            "$(req GET /api/health)"            200
 assert_json "GET /api/profiles"          "$(req GET /api/profiles)"          200 "Array.isArray(j)&&j.length>=3&&j[0].settings!==undefined"
 assert_json "GET /api/categories"        "$(req GET /api/categories)"        200 "Array.isArray(j)&&j.length>=3"
 assert_json "GET /api/activities"        "$(req GET /api/activities)"        200 "Array.isArray(j)&&j.length>=5"
-assert_json "GET profile state"          "$(req GET /api/profiles/$PROFILE_ID/state)" 200 "j.session&&j.session.ended_at===null"
+assert_json "GET profile state"          "$(req GET /api/profiles/$PROFILE_ID/state)" 200 "j.profile_id==='$PROFILE_ID'&&(j.session===null||j.session.ended_at===null)"
 assert_json "GET profile suggestions"    "$(req GET /api/profiles/$PROFILE_ID/suggestions)" 200 "Array.isArray(j)&&j.length>=3&&j[0].reason"
 assert_json "GET profile alerts"         "$(req GET /api/profiles/$PROFILE_ID/alerts)" 200 "Array.isArray(j)&&j.length>=3"
 

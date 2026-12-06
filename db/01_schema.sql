@@ -153,3 +153,15 @@ CREATE INDEX IF NOT EXISTS idx_suggestions_activity    ON suggestions (activity_
 CREATE INDEX IF NOT EXISTS idx_suggestions_alert       ON suggestions (alert_id);
 
 COMMIT;
+
+-- ---------------------------------------------------------------------------
+-- Grants — make table privileges explicit and reproducible.
+-- The backend API connects with the service-role key only; the anon key is
+-- intentionally NOT granted access (the browser never talks to Supabase
+-- directly). GRANT is idempotent.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON ALL TABLES    IN SCHEMA public TO service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES    TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
