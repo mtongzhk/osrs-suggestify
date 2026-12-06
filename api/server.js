@@ -67,6 +67,45 @@ function fail(res, status, code, message, details) {
 const badRequest = (res, msg, details) => fail(res, 400, 'VALIDATION', msg, details);
 const notFound = (res, what = 'Resource') => fail(res, 404, 'NOT_FOUND', `${what} not found.`);
 
+// --- rate limiting -----------------------------------------------------------
+// Fixed-window per-IP limiter. In-memory: under Lambda each warm container keeps
+// its own counters, so this is approximate abuse damping, not a hard quota.
+// Tunables via env; '/api/health' is exempt so monitors stay cheap.
+const RATE_READ_PER_MIN = Number(process.env.RATE_LIMIT_READ_PER_MIN ?? 120);
+const RATE_WRITE_PER_MIN = Number(process.env.RATE_LIMIT_WRITE_PER_MIN ?? 30);
+const rateBuckets = new Map(); // ip -> { count, reset }
+const RATE_WINDOW_MS = 60_000;
+
+function clientIp(req) {
+  return (
+    req.ip ??
+    req.socket?.remoteAddress ??
+    (typeof req.headers?.['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : null) ??
+    'unknown'
+  );
+}
+
+// Returns seconds until retry when limited, else null.
+function rateLimitCheck(req) {
+  const ip = clientIp(req);
+  const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+  const limit = isWrite ? RATE_WRITE_PER_MIN : RATE_READ_PER_MIN;
+  const now = Date.now();
+  let b = rateBuckets.get(ip);
+  if (!b || now >= b.reset) {
+    b = { count: 0, reset: now + RATE_WINDOW_MS };
+    rateBuckets.set(ip, b);
+  }
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) if (now >= v.reset) rateBuckets.delete(k);
+  }
+  b.count += 1;
+  if (b.count > limit) return Math.max(1, Math.ceil((b.reset - now) / 1000));
+  return null;
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
 
@@ -887,6 +926,21 @@ export async function dispatchRequest(req) {
     res.writeHead(204, CORS_HEADERS);
     res.end();
     return res;
+  }
+
+  if (url.pathname !== '/api/health') {
+    const retryAfter = rateLimitCheck(req);
+    if (retryAfter !== null) {
+      res.writeHead(429, {
+        ...JSON_HEADERS,
+        ...CORS_HEADERS,
+        'Retry-After': String(retryAfter),
+      });
+      res.end(JSON.stringify({
+        error: { code: 'RATE_LIMITED', message: `Too many requests — retry in ${retryAfter}s.` },
+      }));
+      return res;
+    }
   }
 
   try {

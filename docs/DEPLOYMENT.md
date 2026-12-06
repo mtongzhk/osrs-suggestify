@@ -1,5 +1,8 @@
 # Deployment — Prototype 3 (AWS)
 
+Target region: **us-east-2 (Ohio)** — the course AWS account is restricted to it.
+Lambda Function URLs and Amplify are both available there.
+
 Target architecture:
 
 ```
@@ -74,6 +77,20 @@ Notes:
 - After code changes: `./deploy/package-lambda.sh && aws lambda update-function-code
   --function-name osrs-suggestify-api --zip-file fileb://deploy/lambda.zip`
 
+### Console / Event Functions UI
+
+The new Lambda "Event Functions" interface is only a console grouping — it does
+not change deployment compatibility. Our package is a standard **Node.js zip**:
+
+- Runtime: **Node.js 20.x**, architecture **arm64**
+- Handler: **`api/lambda.handler`** (file `api/lambda.mjs`, ESM — supported natively)
+- Code upload: choose **"Upload a .zip file"** with `deploy/lambda.zip`
+- Do NOT choose container-image or inline-code options
+
+If the Event Functions flow doesn't expose zip upload, use the function's
+**Code** tab → **Upload from** → **.zip file**, then set the handler under
+**Runtime settings**.
+
 ## 3. Frontend (AWS Amplify)
 
 Recommended: **GitHub-connected Amplify app** (auto-deploys on push to `main`).
@@ -98,7 +115,33 @@ it must point at the Lambda Function URL. Planned approach (implemented in the
 frontend stage): read an optional override from `localStorage`/`?api=` first,
 fall back to the deployed URL constant, and keep `127.0.0.1:8787` for local dev.
 
-## 4. End-to-end check
+## 4. Public-exposure protections
+
+The app has **no authentication** (per spec — profile selection is the only
+"sign-in"). Because the Function URL is public, the API applies these
+server-side protections — none require secrets in the frontend:
+
+- **Service-role key stays server-side** — only Lambda env vars; the browser
+  never sees it or talks to Supabase directly.
+- **Per-IP rate limiting** — fixed-window buckets: 120 reads/min and
+  30 writes/min per IP (`RATE_LIMIT_READ_PER_MIN` /
+  `RATE_LIMIT_WRITE_PER_MIN`). `/api/health` exempt. Under Lambda the counters
+  are per warm container, so this is *approximate* damping, not a hard quota.
+- **CORS origin lock** — set `CORS_ORIGIN` to the Amplify domain; browsers on
+  other origins can't call the API (non-browser clients can, hence rate limits).
+- **Bounded destructive ops** — profile delete is a *soft* delete (restorable
+  from Recently deleted, last 3 kept); there is no hard-delete endpoint. All
+  data is fictional demo data.
+- **Request size cap** — 1 MB JSON body limit; UUID/RSN/integer validation on
+  all inputs.
+
+**Known limitation (documented honestly):** without real auth, a determined
+attacker can still extract nothing secret but *can* call write endpoints —
+rate limits only slow them down. For this course prototype the data is
+fictional and recoverable, which is the accepted residual risk. Do not put
+real player data in this database.
+
+## 5. End-to-end check
 
 ```bash
 API_BASE=https://<function-url>/api ./tests/smoke.sh   # same 8 tests vs Lambda

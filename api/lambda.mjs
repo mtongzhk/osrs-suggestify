@@ -10,12 +10,13 @@
 import { dispatchRequest } from './server.js';
 
 // req objects must be async-iterable of body chunks (readBody() iterates them).
-function requestShim(method, url, body, headers = {}) {
+function requestShim(method, url, body, headers = {}, ip) {
   const chunks = body ? [Buffer.isBuffer(body) ? body : Buffer.from(String(body))] : [];
   return {
     method,
     url,
     headers,
+    ip, // Function URL sourceIp — used by the per-IP rate limiter
     async *[Symbol.asyncIterator]() {
       for (const chunk of chunks) yield chunk;
     },
@@ -50,7 +51,13 @@ export const handler = async (event) => {
     ? Buffer.from(event.body, 'base64')
     : event.body;
 
-  const req = requestShim(method, rawUrl, rawBody, event.headers ?? {});
+  const req = requestShim(
+    method,
+    rawUrl,
+    rawBody,
+    event.headers ?? {},
+    event.requestContext?.http?.sourceIp ?? event.requestContext?.identity?.sourceIp,
+  );
   const res = await dispatchRequest(req);
 
   return {
