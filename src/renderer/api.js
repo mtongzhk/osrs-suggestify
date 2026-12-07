@@ -10,14 +10,30 @@
 function resolveApiBase() {
   try {
     const q = new URLSearchParams(location.search).get('api');
+
     if (q) {
       localStorage.setItem('osrs-api-base', q);
       return q.replace(/\/+$/, '');
     }
+
     const stored = localStorage.getItem('osrs-api-base');
+
     if (stored) return stored.replace(/\/+$/, '');
-  } catch { /* storage unavailable */ }
-  return 'http://127.0.0.1:8787';
+  } catch {
+    /* storage unavailable */
+  }
+
+  // Local development
+  if (
+    location.protocol === 'file:' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '127.0.0.1'
+  ) {
+    return 'http://127.0.0.1:8787';
+  }
+
+  // Production: AWS Lambda
+  return 'https://m6kap2epk7endei3vkat33xi4q0aotdi.lambda-url.us-east-2.on.aws';
 }
 
 const API_BASE = resolveApiBase();
