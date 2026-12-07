@@ -187,21 +187,97 @@ async function getProfile(id) {
 // Level 3: suggestions exclude completed activities and anything the profile
 // hid via "Not now" / "Never show again".
 async function getVisibleSuggestions(profileId) {
-  const [completed, hidden] = await Promise.all([
-    supabase.from('completed_activities').select('activity_id').eq('profile_id', profileId),
-    supabase.from('hidden_activities').select('activity_id').eq('profile_id', profileId),
+  const [completed, hidden, stored, catalog, history] = await Promise.all([
+    supabase.from('completed_activities')
+      .select('activity_id').eq('profile_id', profileId),
+    supabase.from('hidden_activities')
+      .select('activity_id').eq('profile_id', profileId),
+    supabase.from('suggestions')
+      .select('*, activities(activity_id, name, wiki_url, description, categories(name, is_one_time))')
+      .eq('profile_id', profileId)
+      .order('suggested_at', { ascending: false }),
+    supabase.from('activities')
+      .select('activity_id, name, wiki_url, description, categories(name, is_one_time))'),
+    supabase.from('activity_logs')
+      .select('activity_id, ended_at, started_at, sessions!inner(profile_id)')
+      .eq('sessions.profile_id', profileId)
+      .order('started_at', { ascending: false })
+      .limit(100),
   ]);
+
+  for (const [label, result] of [
+    ['completed', completed],
+    ['hidden', hidden],
+    ['stored suggestions', stored],
+    ['activity catalog', catalog],
+    ['activity history', history],
+  ]) {
+    if (result.error) throw new Error(`Unable to load ${label}: ${result.error.message}`);
+  }
+
   const excluded = new Set([
-    ...(completed.data ?? []).map((r) => r.activity_id),
-    ...(hidden.data ?? []).map((r) => r.activity_id),
+    ...completed.data.map((r) => r.activity_id),
+    ...hidden.data.map((r) => r.activity_id),
   ]);
-  const { data, error } = await supabase
-    .from('suggestions')
-    .select('*, activities(activity_id, name, wiki_url, description, categories(name, is_one_time))')
-    .eq('profile_id', profileId)
-    .order('suggested_at', { ascending: false });
-  if (error) throw error;
-  return (data ?? []).filter((s) => !excluded.has(s.activity_id));
+
+  const recent = new Map();
+  for (const log of history.data) {
+    if (!recent.has(log.activity_id)) {
+      recent.set(log.activity_id, log.started_at);
+    }
+  }
+
+  const results = [];
+  const included = new Set();
+
+  for (const suggestion of stored.data) {
+    if (excluded.has(suggestion.activity_id)) continue;
+    if (included.has(suggestion.activity_id)) continue;
+    results.push(suggestion);
+    included.add(suggestion.activity_id);
+    if (results.length >= 5) return results;
+  }
+
+  const candidates = catalog.data
+    .filter((activity) => !excluded.has(activity.activity_id))
+    .filter((activity) => !included.has(activity.activity_id))
+    .sort((a, b) => {
+      const aRecent = recent.get(a.activity_id);
+      const bRecent = recent.get(b.activity_id);
+      if (!aRecent && bRecent) return -1;
+      if (aRecent && !bRecent) return 1;
+      if (aRecent && bRecent) {
+        const difference = new Date(aRecent) - new Date(bRecent);
+        if (difference !== 0) return difference;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+  for (const activity of candidates) {
+    let reason;
+
+    if (recent.has(activity.activity_id)) {
+      reason = 'You have played this activity before. Consider revisiting it for variety.';
+    } else if (activity.categories?.is_one_time) {
+      reason = 'This quest is available in the activity catalog and is not marked completed in this app.';
+    } else {
+      reason = 'You have not logged this activity recently. Consider trying it for variety.';
+    }
+
+    results.push({
+      suggestion_id: null,
+      profile_id: profileId,
+      activity_id: activity.activity_id,
+      alert_id: null,
+      reason,
+      suggested_at: new Date().toISOString(),
+      activities: activity,
+    });
+
+    if (results.length >= 5) break;
+  }
+
+  return results;
 }
 
 const routes = [
@@ -694,11 +770,40 @@ const routes = [
         return fail(res, 409, 'CONFLICT', 'Session has already ended.');
       }
 
-      const endedAt = new Date();
-      const totalMinutes = Math.max(
+    const endedAt = new Date();
+
+    // Close any active activity log before ending the session.
+    const { data: openLog, error: logErr } = await supabase
+      .from('activity_logs')
+      .select('log_id, started_at')
+      .eq('session_id', m[1])
+      .is('ended_at', null)
+      .maybeSingle();
+
+    if (logErr) return dbFail(res, logErr, 'load active activity log');
+
+    if (openLog) {
+      const elapsed = Math.max(
         0,
-        Math.round((endedAt.getTime() - new Date(session.started_at).getTime()) / 60000)
+        Math.round((endedAt.getTime() - new Date(openLog.started_at).getTime()) / 60000)
       );
+
+      const { error: closeErr } = await supabase
+        .from('activity_logs')
+        .update({
+          ended_at: endedAt.toISOString(),
+          elapsed_minutes: elapsed,
+        })
+        .eq('log_id', openLog.log_id);
+
+      if (closeErr) return dbFail(res, closeErr, 'end active activity log');
+    }
+
+    const totalMinutes = Math.max(
+      0,
+      Math.round((endedAt.getTime() - new Date(session.started_at).getTime()) / 60000)
+    );
+
       const { data, error } = await supabase
         .from('sessions')
         .update({ ended_at: endedAt.toISOString(), total_minutes: totalMinutes })
