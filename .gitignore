@@ -37,3 +37,8 @@ coverage/
 
 # Lambda deployment artifact
 deploy/lambda.zip
+
+# Local backup files
+api/server.js.backup
+api/server.js.pre-activity-fix
+src/renderer/app.js.pre-alert-fix
