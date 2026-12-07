@@ -816,10 +816,19 @@ async function init() {
   route();
 
   setInterval(() => { if (state.tracker.session || state.tracker.currentActivity) updateTimers(); }, 1000);
-  setInterval(() => {
+  setInterval(async () => {
     const hash = location.hash || '#/tracker';
+
     if (hash.includes('tracker') && state.profile) {
-      refreshTracker().catch((err) => showError('tracker-error', err));
+      try {
+        if (state.tracker.session) {
+          await api.evaluate(state.profile.profile_id);
+        }
+
+        await refreshTracker();
+      } catch (err) {
+        showError('tracker-error', err);
+      }
     }
   }, 5000);
 }
