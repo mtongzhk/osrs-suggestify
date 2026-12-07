@@ -9,39 +9,59 @@ the player's history and the content their account has not yet completed.
 The app only **notifies and advises**. It never controls the game or forces the player to stop,
 and it only reads account information that is publicly or officially available, per OSRS rules.
 
-**Prototype 2** implements the Level 2 specification: four screens (Activity Tracker, Profiles,
-Suggestions, Settings) backed by a local Node API and a Supabase Postgres database.
+**Prototype 3** implements the Analyst's Level 3 specification as a
+publicly deployed web application. It includes five navigable screens:
+Activity Tracker, Profiles, Suggestions, History, and Settings.
+
+The frontend is hosted on AWS Amplify, the backend API runs independently
+on AWS Lambda, and application data is stored in Supabase PostgreSQL.
+
+**Live application:**
+https://feature-prototyp-tzy4--osrs-suggestify.amplify.app/
 
 ## Architecture
 
-```
-Electron renderer (src/renderer)          4 screens, vanilla JS, no build step
-        │  fetch() → http://127.0.0.1:8787/api/*
-        ▼
-Local backend API (api/server.js)          Node, node:http + @supabase/supabase-js
-        │  service-role key (server-side only, api/.env)
-        ▼
-Supabase Postgres                         9 tables: profiles, settings, categories,
-                                          activities, completed_activities, sessions,
-                                          activity_logs, alerts, suggestions
-```
+OSRS Suggestify uses a three-tier architecture:
 
-- `npm start` launches Electron **and** spawns the API automatically (reuses an already-running
-  API if `npm run api` is active). The API binds to `127.0.0.1:8787` only.
-- The Electron main process also runs a 30-second alert-evaluation tick
-  (`POST /api/profiles/:id/evaluate`) so threshold/session-limit alerts are created even when
-  the window is unfocused.
-- The renderer never talks to Supabase directly; all persistence flows through the local API.
-- API contract: `api/openapi.yaml`; setup/testing details: `api/README.md`.
+- **Frontend — AWS Amplify:** Hosts the public web application using HTML, CSS, and vanilla JavaScript.
+- **Backend — AWS Lambda:** Runs the independent Node.js API (`api/lambda.js` and `api/server.js`).
+- **Database — Supabase PostgreSQL:** Stores profiles, settings, activities, sessions, activity logs, alerts, suggestions, completed activities, and hidden activities.
+
+### Data flow
+
+1. Users access the application through AWS Amplify.
+2. The frontend sends HTTP requests to the AWS Lambda API.
+3. AWS Lambda queries or updates Supabase using server-side credentials.
+4. The API returns live data to the frontend.
+
+The frontend never accesses Supabase directly. Database credentials remain on the backend.
+
+### Deployment
+
+**Public application:**
+https://feature-prototyp-tzy4--osrs-suggestify.amplify.app/
+
+**Backend:** AWS Lambda function `osrs-suggestify-api` in `us-east-2`.
+
+The frontend is deployed automatically from the GitHub branch `feature/prototype-3`. Lambda deployment uses `deploy/package-lambda.sh` to create a ZIP package for upload through the AWS Console.
+
+The project also supports local development using Node.js and Electron. See the Local setup section below.
+
+API documentation: `api/openapi.yaml` and `api/README.md`.
 
 ## Screens
 
-| Screen | Route | Contents |
+OSRS Suggestify includes five navigable screens:
+
+| Screen | Route | Functionality |
 | --- | --- | --- |
-| Activity Tracker (home) | `#/tracker` | Active profile, session + activity timers, manual activity selector, alert banners with unlimited snooze, session start/end |
-| Profiles | `#/profiles` | Create/switch profiles; each profile links to one OSRS account (`game_username` unique) |
-| Suggestions | `#/suggestions` | Suggested activities with reasons; completed one-time activities excluded; "Mark completed" for quests |
-| Settings | `#/settings` | Session Time Limit, Activity Alert Threshold (default 180 min), Alert Snooze, alert method — per profile |
+| Activity Tracker | `#/tracker` | Start/end sessions, track activity time, switch activities, receive popup and sound alerts, snooze or dismiss alerts |
+| Profiles | `#/profiles` | Create, select, delete, and restore OSRS profiles |
+| Suggestions | `#/suggestions` | View recommended activities, hide suggestions, and mark one-time activities completed |
+| History | `#/history` | View past alerts, recorded activities, and completed sessions |
+| Settings | `#/settings` | Configure session limits, activity thresholds, snooze duration, and notification sounds |
+
+All five screens use the deployed backend API and live Supabase data.
 
 ## Documentation
 
@@ -58,9 +78,17 @@ Supabase Postgres                         9 tables: profiles, settings, categori
 
 ## Database
 
-`db/01_schema.sql` and `db/02_seed.sql` create and seed all nine tables (3–5 rows each) on a
-clean Supabase project. Run them in the Supabase SQL Editor in order. Field names, foreign
-keys, and constraints follow the Analyst's Level 2 specification exactly.
+
+Create a Supabase PostgreSQL project and run these SQL scripts in the Supabase SQL Editor, in order:
+
+1. `db/01_schema.sql` — Creates the initial database tables.
+2. `db/02_seed.sql` — Inserts the initial activity and category data.
+3. `db/03_level3.sql` — Applies Prototype 3 updates, including hidden activities, soft-deleted profiles, sound preferences, and alert status tracking.
+
+For an existing Prototype 2 database, only the Level 3 migration is needed.
+
+Keep the Supabase service-role key on the backend. Never commit credentials to GitHub or expose them in frontend code.
+
 
 ## Prerequisites
 
@@ -78,7 +106,7 @@ cp api/.env.example api/.env
 #    edit api/.env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (Project Settings → API)
 
 # 3. Apply the database scripts in the Supabase SQL Editor (once)
-#    db/01_schema.sql, then db/02_seed.sql
+#    db/01_schema.sql, then db/02_seed.sql, then db/03_level3.sql
 
 # 4. Launch the app (Electron + API start together)
 npm start
@@ -93,6 +121,25 @@ npm run api
 `api/.env` is gitignored — never commit real credentials. The service-role key stays on the
 backend only.
 
+## Public Demo Instructions
+
+**Application URL:**
+https://feature-prototyp-tzy4--osrs-suggestify.amplify.app/
+
+No account registration or login is required to view the application.
+
+1. Open the public URL in a web browser.
+2. Navigate to Profiles and select an existing profile or create a new one.
+3. Open Activity Tracker, start a session, and select an OSRS activity.
+4. Use Suggestions to view recommended activities and hide or complete suggestions.
+5. Open History to review recorded sessions, activities, and alerts.
+6. Open Settings to configure alert thresholds, snooze duration, and notification sounds.
+7. Return to Activity Tracker to test activity switching, timers, and alerts.
+
+The application uses a live AWS Lambda API connected to Supabase PostgreSQL. Changes to profile data and settings are stored in the database.
+
+**Note:** This is a shared demonstration environment. Visitors may encounter existing test profiles and data created by other users.
+
 ## Prototype limitations
 
 - **Activity detection is manual.** US-4 (automatic in-game activity detection) has no
@@ -103,6 +150,9 @@ backend only.
   Activity Alert Threshold, Alert Snooze) — flagged for Analyst confirmation vs. the original
   site map's sub-pages.
 - **No authentication/RLS** — single-device prototype; the service-role key is server-side only.
+- **Public demo security:** The AWS Lambda API is publicly accessible without authentication. Supabase Row Level Security (RLS) is not enabled for this prototype. The application should not be used to store sensitive information.
+- **Shared demo data:** Visitors use the same demonstration database. Profiles, sessions, settings, and other records may be changed by other visitors.
+- **Deployment workflow:** AWS Amplify automatically deploys frontend changes from GitHub, but backend Lambda changes require a separate ZIP deployment using `deploy/package-lambda.sh`.
 
 ## Known technical dependency (unresolved)
 
